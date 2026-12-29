@@ -1,0 +1,8 @@
+QX-StopWatch
+Copyright 2026 ringo-en
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository bundles third-party software under its own license:
+- firmware/lib/esp_new_jpeg — Espressif (ESPRESSIF MIT License; for use on
+  Espressif products). See firmware/lib/esp_new_jpeg/LICENSE.

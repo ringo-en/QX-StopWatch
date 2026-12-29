@@ -1,0 +1,7 @@
+{
+  "name": "esp_new_jpeg",
+  "version": "1.0.2",
+  "description": "Espressif JPEG encoder and decoder (ESP32-S3 binary only, unmodified)",
+  "repository": {"type": "git", "url": "https://github.com/espressif/esp-adf-libs"},
+  "platforms": "espressif32"
+}

@@ -1,0 +1,12 @@
+.DS_Store
+._*
+secrets/
+build/
+.pio/
+.vscode/
+
+# プロジェクト指示（非公開）
+CLAUDE.md
+
+# 作業記録（非公開）
+docs/worklog/

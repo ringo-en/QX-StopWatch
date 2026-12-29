@@ -1,0 +1,53 @@
+# QX-StopWatch
+
+手首の M5Stack StopWatch を、Sony QX100 の**手元のファインダー兼シャッター**にする。
+
+## 誰のためか
+カメラを目の高さに上げられない人、車いすの人、腕を伸ばしたり、カメラを置いたりして撮りたい人。
+レンズ（QX100）は好きな位置に置き、手元の時計で映像を見て、ボタンで撮る。
+
+## 構成
+| | |
+| --- | --- |
+| カメラ | Sony DSC-QX100（Wi-Fi のアクセスポイントになる。Camera Remote API = HTTP の JSON-RPC） |
+| 手元 | M5Stack StopWatch（ESP32-S3R8、1.75 インチ円形 AMOLED 466×466、タッチ、ボタン 2 つ、振動） |
+| 開発 | Mac（まず Mac から QX100 の通信を確かめる） |
+
+StopWatch と QX100 だけで完結させる（スマホやパソコンは要らない）。
+
+## 進め方
+0. Mac と QX100 で通信を確かめる（つなぎ方、ライブビュー、シャッター）
+1. StopWatch: ライブビューとシャッター
+2. ピントが合ったら振動、ズーム、タップでピント合わせ
+3. 「私の設定」（ボタンの割り当て、振動の強さ、文字の大きさ）に合わせて動く
+
+## 使い方（ライブビュー）
+1. Wi-Fi の設定: `firmware/include/wifi_secrets.example.h` を `secrets/wifi_secrets.h` にコピーし、QX100 の SSID とパスワードを書く（`secrets/` は Git に入らない）
+2. 通信の確認（任意）: Mac の Wi-Fi を QX100 につなぎ、`python3 tools/qx_probe.py`
+3. 書き込み: StopWatch を USB でつなぎ、`cd firmware && pio run -e stopwatch -t upload -t monitor`
+   - 書き込めないときは、電源ボタンを緑の LED が点滅するまで長押しして離す（ダウンロードモード）
+4. QX100 の電源を入れる。Mac やスマホが QX100 につながっていたら切る
+
+操作:
+- **タップ**: その位置にピントを合わせる。枠をもう一度タップで解除。小さい緑の枠と振動 1 回 = 合った、赤い破線の枠と振動 2 回 = 合わなかった
+- **左右フリック（ライブ）**: 露出補正を増減（右=明るく / 左=暗く）
+- **赤（電源）ボタンを 1 回**: 全画角表示と丸窓表示（左右が切れる）の切り替え。2 回続けて押すと電源オフ
+- **青ボタン**: メニュー。タイル状の一覧（撮影モード・F値・ISO感度・露出補正・ホワイトバランス・セルフタイマー）から選び、詳細画面で左右フリック=値・上下フリック=項目（端は循環）
+- 画面上に撮影情報の HUD（焦点距離＋W–T ズーム目盛り、StopWatch の電池、モード/SS/F/露出補正/WB）。撮影時はライブ枠が一瞬白く光る
+- 撮影は QX100 本体のシャッターボタンで行う
+- 黄ボタン: 予備（未割り当て）
+
+プロトコル部分のテスト: `cd firmware && pio test -e native`
+
+## 状態
+実機（QX100 + StopWatch）でライブビュー（約 13〜15 fps）、タップでのピント、撮影情報 HUD、メニュー（タイル一覧＋詳細）、焼き付き対策が動いている。
+
+## 使っているライブラリ
+- M5Unified / M5GFX（M5Stack）、ArduinoJson
+- esp_new_jpeg（Espressif、`firmware/lib/esp_new_jpeg` に同梱。Espressif 製品での利用に限るライセンス。`firmware/lib/esp_new_jpeg/LICENSE` を参照）
+
+## ライセンスと免責
+- 本リポジトリのコード（`firmware/src`・`firmware/include`・`firmware/test`・`tools/` など、作者が書いた部分）は **Apache License 2.0** で提供します（`LICENSE`／`NOTICE` 参照）。
+- 同梱の `firmware/lib/esp_new_jpeg` は Espressif の別ライセンス（ESPRESSIF MIT License。Espressif 製品での利用に限る。`firmware/lib/esp_new_jpeg/LICENSE` 参照）。利用ライブラリ（M5Unified / M5GFX / ArduinoJson 等）はそれぞれのライセンスに従います。
+- **無保証・自己責任**：本ソフトウェアは「現状のまま（AS IS）」提供され、明示・黙示を問わずいかなる保証もありません。本ソフトウェアの利用または利用不能によって生じたいかなる損害についても、作者は責任を負いません。
+- 本プロジェクトは個人の非公式なものです。Sony・M5Stack・Espressif 等の名称・商標は各権利者に帰属し、これらの企業とは一切関係ありません。各機器・API は、各社の利用規約・適用法令の範囲で、自己責任でご利用ください。
