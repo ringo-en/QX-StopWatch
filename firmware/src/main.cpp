@@ -86,7 +86,7 @@ struct AfResult {
   uint32_t seq;
   AfState state;
 };
-enum class Command : uint8_t { Focus, Release, LoadSetting, ApplySetting, AdjustEv };
+enum class Command : uint8_t { Focus, Release, LoadSetting, ApplySetting, AdjustEv, CycleWB };
 struct CameraRequest {
   Command command;
   uint32_t seq;
@@ -285,7 +285,8 @@ void cameraTask(void*) {
           Serial.printf("[af] %s %u ms\n", ok ? "合った" : "合わなかった", unsigned(millis() - t));
           if (ok && req.shoot) {  // タッチ撮影: ピントが合ったらそのままシャッター
             JsonDocument sh;
-            rpc(url, "actTakePicture", sh, "", true);  // 撮影（白枠は getEvent 検知で光る）
+            rpc(url, "actTakePicture", sh, "", true);  // 撮影
+            shotFlashAt = millis();  // 白枠フラッシュを即出す
             buzzRequest = 1;
             cancelTouch(url);  // 枠を解除
             touchHeld = false;
@@ -335,6 +336,36 @@ void cameraTask(void*) {
             hh.evMin = lo;
             hh.evMax = hi;
             hudWrite(hh);
+          }
+          break;
+        }
+        case Command::CycleWB: {  // 下フリック: ホワイトバランスを順送り
+          if (touchHeld) {
+            cancelTouch(url);
+            watching = false;
+            post(seq, AfState::None);
+          }
+          JsonDocument r;
+          if (!rpc(url, "getAvailableWhiteBalance", r, "", true)) break;
+          const std::string cur = r["result"][0]["whiteBalanceMode"] | "";
+          std::vector<std::string> modes;  // 色温度は数値指定が要るので順送りから除く
+          for (JsonVariantConst v : r["result"][1].as<JsonArrayConst>()) {
+            const std::string m = v["whiteBalanceMode"] | "";
+            if (!m.empty() && m != "Color Temperature") modes.push_back(m);
+          }
+          if (modes.empty()) {
+            buzzRequest = 2;
+            break;
+          }
+          int idx = 0;
+          for (int i = 0; i < int(modes.size()); ++i)
+            if (modes[i] == cur) idx = i;
+          const std::string nx = modes[(idx + 1) % modes.size()];
+          if (rpc(url, "setWhiteBalance", res, ("\"" + nx + "\",false,-1").c_str(), true)) {
+            HudInfo hh = hudRead();
+            strlcpy(hh.wb, nx.c_str(), sizeof(hh.wb));
+            hudWrite(hh);
+            buzzRequest = 1;
           }
           break;
         }
@@ -676,8 +707,9 @@ void drawFocusFrame(int originX, int originY) {
 M5Canvas menuCanvas;  // 映像に重ねる絵（PSRAM）。kMenuKey の色の所は映像が見える
 constexpr uint16_t kMenuKey = 0x0821;
 bool menuOpen = false;
-bool menuGrid = false;   // true: ハニカム一覧 / false: 1 項目の値変更（詳細）
-bool gridDirty = false;  // ハニカムを描き直す
+bool menuGrid = false;     // true: ハニカム一覧 / false: 詳細（値変更 or 設定）
+bool gridDirty = false;    // ハニカムを描き直す
+bool settingsOpen = false; // 詳細のうち、設定画面（ボタン割り当て）を開いている
 int menuItem = 0;
 
 int menuTop() { return M5.Display.height() * 32 / 100; }
@@ -780,6 +812,19 @@ void drawMenu() {
         const int wdt = cur ? 4 : 2;
         c.fillRect(x - wdt / 2, ty - th / 2, wdt, th, cur ? TFT_YELLOW : TFT_DARKGREY);
       }
+      if (menuItem == kEv) {  // 両端に -3 / +3（".0" を省いた段数）
+        auto shorten = [](std::string v) {
+          const size_t p = v.find(".0");
+          if (p != std::string::npos) v.erase(p);
+          return v;
+        };
+        c.setFont(&fonts::lgfxJapanGothicP_16);
+        c.setTextColor(kInk);
+        c.setTextDatum(middle_right);
+        c.drawString(shorten(choice.labels.front()).c_str(), lx - 6, ty);
+        c.setTextDatum(middle_left);
+        c.drawString(shorten(choice.labels.back()).c_str(), rx + 6, ty);
+      }
     }
   }
 
@@ -866,13 +911,14 @@ void drawIcon(lgfx::LGFXBase& d, int id, int cx, int cy, uint32_t col) {
       d.setTextColor(col);
       d.drawString("ISO", cx, cy);
       break;
-    case kEv: {  // 明るさ（太陽）
-      d.fillCircle(cx, cy, 8, col);
-      for (int k = 0; k < 8; ++k) {
-        const float a = k * (M_PI / 4);
-        d.drawLine(cx + int(12 * cosf(a)), cy + int(12 * sinf(a)), cx + int(18 * cosf(a)),
-                   cy + int(18 * sinf(a)), col);
-      }
+    case kEv: {  // 露出補正: □を／で分け、左上は空白に +、右下は塗りつぶして − を抜く
+      const int s = 11;
+      d.fillTriangle(cx + s, cy - s, cx + s, cy + s, cx - s, cy + s, col);  // 右下を塗る
+      d.drawRect(cx - s, cy - s, 2 * s, 2 * s, col);                        // 枠
+      d.drawFastHLine(cx - 9, cy - 5, 7, col);  // + 横棒（左上・空白側）
+      d.drawFastVLine(cx - 6, cy - 8, 7, col);  // + 縦棒
+      d.drawFastHLine(cx + 1, cy + 4, 7, 0x18E3);  // − を背景色で抜く（塗り側）
+      d.drawFastHLine(cx + 1, cy + 5, 7, 0x18E3);  // 2px 太め
       break;
     }
     case kWhiteBalance:  // 文字 WB
@@ -898,12 +944,15 @@ void drawIcon(lgfx::LGFXBase& d, int id, int cx, int cy, uint32_t col) {
 // 中央タイル（ボタン入替）の半径
 constexpr int kCenterR = 56;
 
-// ボタン入替のアイコン（⇄: 上は右向き・下は左向きの矢印）
-void drawSwapIcon(lgfx::LGFXBase& d, int cx, int cy, uint32_t col) {
-  d.drawFastHLine(cx - 12, cy - 4, 20, col);
-  d.fillTriangle(cx + 8, cy - 9, cx + 8, cy + 1, cx + 15, cy - 4, col);
-  d.drawFastHLine(cx - 8, cy + 4, 20, col);
-  d.fillTriangle(cx - 8, cy - 1, cx - 8, cy + 9, cx - 15, cy + 4, col);
+// 設定アイコン: 道具箱（取っ手＋本体＋ふたの分割線と持ち手のくぼみ）
+void drawSettingsIcon(lgfx::LGFXBase& d, int cx, int cy, uint32_t col) {
+  const int bw = 28, bh = 18, bx = cx - bw / 2, by = cy - 4;
+  d.drawFastHLine(cx - 6, by - 8, 12, col);  // 取っ手（逆 U 字）
+  d.drawFastVLine(cx - 6, by - 8, 8, col);
+  d.drawFastVLine(cx + 5, by - 8, 8, col);
+  d.fillRoundRect(bx, by, bw, bh, 3, col);              // 本体
+  d.drawFastHLine(bx + 1, by + 6, bw - 2, 0x18E3);      // ふたの分割線（背景色で抜く）
+  d.fillRect(cx - 4, by + 1, 8, 5, 0x18E3);             // 上段中央の持ち手のくぼみ
 }
 
 void drawGrid() {
@@ -934,28 +983,60 @@ void drawGrid() {
     c.drawString(val.c_str(), cx, cy + 28);
     c.setTextSize(1);
   }
-  // 中央: ボタン入替（設定）タイル
+  // 中央: 設定（環境設定）タイル
   const int mc = c.width() / 2;
   c.fillCircle(mc, mc, kCenterR, 0x18E3);
   c.drawCircle(mc, mc, kCenterR, 0x4208);
-  drawSwapIcon(c, mc, mc - 14, kInk);
+  drawSettingsIcon(c, mc, mc - 14, kInk);
   c.setTextDatum(middle_center);
-  c.setFont(&fonts::lgfxJapanGothicP_16);
-  c.setTextColor(TFT_LIGHTGREY);
-  c.drawString("ボタン", mc, mc + 8);
-  c.setFont(&fonts::lgfxJapanGothicP_20);
-  c.setTextColor(TFT_YELLOW);
-  c.drawString(btnSwap ? "入替" : "標準", mc, mc + 30);
   c.setTextSize(1);
+  c.setFont(&fonts::lgfxJapanGothicP_20);
+  c.setTextColor(kInk);
+  c.drawString("設定", mc, mc + 24);
 }
 
 // タップが当たったタイルを開く。当たれば true
+// 設定画面（ボタン割り当て）。menuCanvas に透過キーで描く
+void drawSettings() {
+  M5Canvas& c = menuCanvas;
+  const int size = c.width(), mid = size / 2, top = menuTop(), bottom = size - top;
+  const uint16_t kYel = TFT_YELLOW, kBlu = 0x3C1F;  // 実際のボタンの色
+  c.fillScreen(kMenuKey);
+  c.fillRect(0, top, size, bottom - top, TFT_BLACK);
+  drawNeighbor(c, top / 2, true, "戻る");  // 上=戻る
+  c.setTextSize(1);
+  c.setTextDatum(top_center);
+  c.setFont(&fonts::lgfxJapanGothicP_24);
+  c.setTextColor(kInk);
+  c.drawString("ボタン割り当て", mid, top + 14);
+  // 物理ボタンは固定（左=黄・右=青）。タップで、下の白文字（役割）が入れ替わる
+  const int r = 30, cl = mid - 70, cr = mid + 70, cyc = mid - 8;
+  c.fillCircle(cl, cyc, r, kYel);  // 左: 黄（黒文字）
+  c.fillCircle(cr, cyc, r, kBlu);  // 右: 青（白文字）
+  c.setTextDatum(middle_center);
+  c.setFont(&fonts::lgfxJapanGothicP_28);
+  c.setTextColor(TFT_BLACK);
+  c.drawString("黄", cl, cyc);
+  c.setTextColor(TFT_WHITE);
+  c.drawString("青", cr, cyc);
+  // 役割（白文字）: 標準=黄:再生 / 青:メニュー。btnSwap で左右が入れ替わる
+  c.setFont(&fonts::lgfxJapanGothicP_24);
+  c.setTextColor(TFT_WHITE);
+  c.drawString(btnSwap ? "メニュー" : "再生", cl, cyc + r + 22);
+  c.drawString(btnSwap ? "再生" : "メニュー", cr, cyc + r + 22);
+  c.setFont(&fonts::lgfxJapanGothicP_20);
+  c.setTextColor(TFT_LIGHTGREY);
+  c.setTextDatum(bottom_center);
+  c.drawString("タップで入替", mid, bottom - 14);
+}
+
 bool tapGrid(int x, int y) {
-  const int mc = M5.Display.width() / 2;  // 中央: ボタン入替をその場でトグル
+  const int mc = M5.Display.width() / 2;  // 中央: ボタン割り当ての設定画面へ
   if ((x - mc) * (x - mc) + (y - mc) * (y - mc) <= kCenterR * kCenterR) {
-    btnSwap = !btnSwap;
-    saveSettings();
-    gridDirty = true;
+    menuGrid = false;
+    settingsOpen = true;
+    needClear = true;
+    drawSettings();
     return true;
   }
   for (int i = 0; i < kSettingCount; ++i) {
@@ -1322,7 +1403,13 @@ bool handleInput(bool live) {
           pbCy -= (e.dy / pbLastScale) / pbLastEH;
           pbRedraw = true;
         } else if (abs(e.dx) >= 50 && abs(e.dx) >= abs(e.dy)) {
-          navRequest += e.dx < 0 ? -1 : 1;  // 左=新しい方へ / 右=古い方へ
+          navRequest += e.dx < 0 ? -1 : 1;  // スワイプは直感に合わせる（左へ払う=新しい方）
+        }
+      } else if (e.gesture == Gesture::Tap && pbZoom <= 1.0f) {
+        const int mid = size / 2;  // 左右端の矢印タップで送る（循環。フリックと同じ向き）
+        if (abs(e.y - mid) < size / 3) {
+          if (e.x < size * 0.30f) navRequest += 1;       // 左矢印: 古い方へ（番号↓）
+          else if (e.x > size * 0.70f) navRequest -= 1;  // 右矢印: 新しい方へ（番号↑）
         }
       }
     }
@@ -1343,7 +1430,11 @@ bool handleInput(bool live) {
         sendCamera(Command::Release);
       }
       menuOpen = menuGrid = gridDirty = true;
+      settingsOpen = false;
       openGrid();
+    } else if (settingsOpen) {  // 設定 → 一覧へ戻る
+      settingsOpen = false;
+      menuGrid = gridDirty = true;
     } else if (!menuGrid) {  // 詳細 → 一覧へ戻る（撮影モード変更後など、全項目を取り直す）
       menuGrid = gridDirty = true;
       openGrid();
@@ -1357,13 +1448,28 @@ bool handleInput(bool live) {
   while (xQueueReceive(touchQ, &e, 0) == pdTRUE) {
     if (!live) continue;
     if (menuOpen) {
+      if (settingsOpen) {  // 設定画面: 上=戻る / それ以外のタップ=入替
+        if (e.gesture == Gesture::Tap) {
+          dirty = true;
+          if (e.y < menuTop()) {  // 上=戻る
+            settingsOpen = false;
+            menuGrid = gridDirty = true;
+            needClear = true;
+          } else {  // タップで黄・青を入替
+            btnSwap = !btnSwap;
+            saveSettings();
+            drawSettings();
+          }
+        }
+        continue;
+      }
       if (e.gesture == Gesture::Tap) {
         dirty = true;
         if (menuGrid) tapGrid(e.x, e.y);
         else tapMenu(e.x, e.y);
       } else if (e.gesture == Gesture::Drag && !menuGrid) {  // 詳細: 左右で値 / 上下で項目
         dirty = true;
-        if (abs(e.dx) >= abs(e.dy)) stepValue(e.dx < 0 ? 1 : -1);  // 左=次 / 右=前
+        if (abs(e.dx) >= abs(e.dy)) stepValue(e.dx > 0 ? 1 : -1);  // 右=増加（ライブ・タップと同じ）
         else openMenuItem(menuItem + (e.dy < 0 ? -1 : 1));  // 上=前 / 下=次
       }
       continue;
@@ -1377,9 +1483,13 @@ bool handleInput(bool live) {
         sendCamera(Command::AdjustEv, e.dx > 0 ? 1 : -1);  // 右=明るく / 左=暗く
         dirty = true;
       } else if (abs(e.dy) > abs(e.dx) && abs(e.dy) >= 40) {
-        touchShutter = e.dy < 0;  // 上=ON / 下=OFF
-        saveSettings();
-        hudForce = true;  // 上段中央の表示を更新
+        if (e.dy < 0) {  // 上: タッチ撮影 ON/OFF トグル
+          touchShutter = !touchShutter;
+          saveSettings();
+          hudForce = true;  // 上段中央の表示を更新
+        } else {  // 下: ホワイトバランス順送り
+          sendCamera(Command::CycleWB);
+        }
         dirty = true;
       }
       continue;
@@ -1410,7 +1520,7 @@ bool handleInput(bool live) {
     if (r.state == AfState::Failed) buzzRequest = 2;
     dirty = true;
   }
-  if (settingsChanged.exchange(false) && menuOpen) {
+  if (settingsChanged.exchange(false) && menuOpen && !settingsOpen) {
     if (menuGrid) {
       gridDirty = true;  // 現在値がそろったら一覧を描き直す
     } else {
@@ -1580,11 +1690,30 @@ void drawPill(const std::string& text, int y) {
   M5.Display.drawString(text.c_str(), w / 2, y);
 }
 
+// 再生中、写真の左右に送り矢印を出す（循環するので常に両方。タップでも移動。拡大中は出さない）
+void drawPbArrows() {
+  if (pbZoom > 1.0f || pbTotal.load() <= 1) return;
+  auto& d = M5.Display;
+  const int size = d.width(), mid = size / 2;
+  const int ew = 28, eh = 110;  // 縦長の帯でタップしやすく
+  {  // 左: 古い方へ（◄）
+    const int cx = 28;
+    d.fillRoundRect(cx - ew / 2, mid - eh / 2, ew, eh, ew / 2, TFT_BLACK);
+    d.fillTriangle(cx + 8, mid - 16, cx + 8, mid + 16, cx - 9, mid, kInk);
+  }
+  {  // 右: 新しい方へ（►）
+    const int cx = size - 28;
+    d.fillRoundRect(cx - ew / 2, mid - eh / 2, ew, eh, ew / 2, TFT_BLACK);
+    d.fillTriangle(cx - 8, mid - 16, cx - 8, mid + 16, cx + 9, mid, kInk);
+  }
+}
+
 // 再生中、写真の下の帯に「今の番号 / 枚数」を出す
 void drawPbOverlay() {
   // 内部 index は 0=最新。表示は最新を総数、最古を 1 にする（撮った順の番号）
   drawPill(std::to_string(pbTotal.load() - pbIndex.load()) + " / " + std::to_string(pbTotal.load()),
            M5.Display.height() - 30);
+  drawPbArrows();
 }
 
 // ---- ライブ画面の情報表示（HUD） ----
@@ -1612,22 +1741,35 @@ int circleHalfChord(int y) {
 // すべて白。1 段ごとに長い刻み、1/3 段ごとに短い刻み。現在位置は線の上に下向き ▼。
 void drawEvIndicator(int cx, int y, const HudInfo& h) {
   auto& d = M5.Display;
-  const int scaleW = 2 * circleHalfChord(y + 12) - 24;  // その高さの円幅いっぱい
+  const int step = h.evStep > 0 ? h.evStep : 3;
+  char lo[6], hi[6];  // 端の段数（例 -3 / +3）
+  snprintf(lo, sizeof(lo), "%d", h.evMin / step);
+  snprintf(hi, sizeof(hi), "%+d", h.evMax / step);
+  d.setFont(&fonts::lgfxJapanGothicP_16);
+  d.setTextSize(1);
+  const int lw = d.textWidth(lo), hw = d.textWidth(hi), gap = 7;
+  const int avail = 2 * circleHalfChord(y + 12) - 24;  // その高さの円幅いっぱい
+  const int scaleW = avail - lw - hw - 2 * gap;
   if (scaleW < 40) return;
-  const int x0 = cx - scaleW / 2;
-  d.fillRoundRect(x0 - 10, y - 2, scaleW + 20, 26, 6, TFT_BLACK);
-  const int sx = x0, sy = y + 12;
+  const int total = lw + gap + scaleW + gap + hw;
+  const int x0 = cx - total / 2;
+  d.fillRoundRect(x0 - 8, y - 2, total + 16, 26, 6, TFT_BLACK);
+  const int sy = y + 12;
+  d.setTextColor(kInk);
+  d.setTextDatum(middle_left);
+  d.drawString(lo, x0, sy);  // 左端 -3
+  d.setTextDatum(middle_right);
+  d.drawString(hi, x0 + total, sy);  // 右端 +3
+  const int sx = x0 + lw + gap;
   d.drawFastHLine(sx, sy, scaleW, kInk);
-  {
-    const int range = h.evMax - h.evMin;
-    for (int i = h.evMin; i <= h.evMax; ++i) {
-      const int tx = sx + scaleW * (i - h.evMin) / range;
-      const int th = (i % h.evStep) == 0 ? 10 : 5;  // 線から下へ
-      d.drawFastVLine(tx, sy, th, kInk);
-    }
-    const int kx = sx + scaleW * (h.evComp - h.evMin) / range;
-    d.fillTriangle(kx, sy - 2, kx - 5, sy - 11, kx + 5, sy - 11, kInk);  // 下向き ▼
+  const int range = h.evMax - h.evMin;
+  for (int i = h.evMin; i <= h.evMax; ++i) {
+    const int tx = sx + scaleW * (i - h.evMin) / range;
+    const int th = (i % step) == 0 ? 10 : 5;  // 線から下へ
+    d.drawFastVLine(tx, sy, th, kInk);
   }
+  const int kx = sx + scaleW * (h.evComp - h.evMin) / range;
+  d.fillTriangle(kx, sy - 2, kx - 5, sy - 11, kx + 5, sy - 11, kInk);  // 下向き ▼
 }
 
 // 下段 1 段目（モード・SS・F値・露出補正値・ISO）。各値を「最大幅のスロット」に入れて
@@ -1763,63 +1905,61 @@ void drawHud(const HudInfo& h, int batt) {
     d.setTextColor(col);
     d.drawString(buf, rx, topY);
   }
-  // 上帯 中央: タッチ撮影の ON/OFF（カメラアイコン＋状態）
+  // 上帯 中央: タッチ撮影（上フリックで切替）。点灯=ON / 減光=OFF
   {
-    const char* st = touchShutter ? "ON" : "OFF";
-    const uint32_t col = touchShutter ? TFT_YELLOW : TFT_DARKGREY;
-    d.setFont(&fonts::lgfxJapanGothicP_16);
-    d.setTextDatum(bottom_left);
+    const char* st = touchShutter ? "タッチON" : "タッチOFF";
+    const uint32_t col = touchShutter ? TFT_YELLOW : 0xAD55;  // OFF は厳密な無彩色グレー（R=B, G=2R）
+    d.setFont(&fonts::lgfxJapanGothicP_20);
     d.setTextSize(1);
-    const int icoW = 22, gap = 4;
     const int sw = d.textWidth(st);
-    const int total = icoW + gap + sw;
+    const int aw = 13, gap = 4;  // 上向き矢印（上フリックのヒント）
+    const int total = aw + gap + sw;
     const int x = cx - total / 2;
-    d.fillRoundRect(x - 6, topY - 22, total + 12, 24, 6, TFT_BLACK);
-    // カメラアイコン
-    const int iy = topY - 16;
-    d.drawRoundRect(x, iy, icoW, 14, 3, col);
-    d.fillRect(x + icoW / 2 - 4, iy - 3, 8, 4, col);
-    d.fillCircle(x + icoW / 2, iy + 7, 4, col);
+    d.fillRoundRect(x - 8, topY - 22, total + 16, 24, 6, TFT_BLACK);
+    const int axc = x + aw / 2, ymid = topY - 8;  // ↑
+    d.fillTriangle(axc - 6, ymid + 6, axc + 6, ymid + 6, axc, ymid - 6, col);
     d.setTextColor(col);
-    d.drawString(st, x + icoW + gap, topY);
+    d.setTextDatum(bottom_left);
+    d.drawString(st, x + aw + gap, topY);
   }
   // 下段: 3 段（1 モード/絞り/SS/ISO、2 露出補正インジケーター、3 WB）。円幅に合わせ縮小
-  auto centerLine = [&](const std::string& s, int y) {
+  // arrow: 0=なし / 1=↑ / 2=↓（フリック操作のヒント）
+  auto centerLine = [&](const std::string& s, int y, int arrow) {
     if (s.empty()) return;
     d.setFont(&fonts::lgfxJapanGothicP_20);
-    d.setTextDatum(top_center);
     d.setTextSize(1);
-    const int avail = 2 * circleHalfChord(y + 11) - 20;
+    const int aw = arrow ? 15 : 0, agap = arrow ? 4 : 0;
+    const int avail = 2 * circleHalfChord(y + 11) - 20 - aw - agap;
     const int full = d.textWidth(s.c_str());
     if (full > avail) d.setTextSize(float(avail) / full);
     const int tw = d.textWidth(s.c_str());
-    d.fillRoundRect(cx - tw / 2 - 6, y - 2, tw + 12, 26, 6, TFT_BLACK);
+    const int all = aw + agap + tw, gx = cx - all / 2;
+    d.fillRoundRect(gx - 6, y - 2, all + 12, 26, 6, TFT_BLACK);
     d.setTextColor(kInk);
-    d.drawString(s.c_str(), cx, y);
+    if (arrow) {
+      const int axc = gx + aw / 2, ym = y + 11;  // ↑ / ↓
+      if (arrow == 1) d.fillTriangle(axc - 6, ym + 6, axc + 6, ym + 6, axc, ym - 6, kInk);
+      else d.fillTriangle(axc - 6, ym - 6, axc + 6, ym - 6, axc, ym + 6, kInk);
+    }
+    d.setTextDatum(top_left);
+    d.drawString(s.c_str(), gx + aw + agap, y);
     d.setTextSize(1);
   };
   if (h.valid) drawRow1(cx, botY, h);  // 1 段目は固定スロットで描く（l1 は変化検出用）
   if (h.valid) drawEvIndicator(cx, botY + 28, h);
-  centerLine(wb, botY + 56);
+  centerLine(wb, botY + 56, 2);  // WB は下フリックで順送り → ↓ を付ける
   d.setTextSize(1);
 }
 
 // 撮影された直後: ライブビュー矩形の最外周 1 px を白枠にして一瞬囲う。
 // 映像と同じ範囲（円の内側）に収まるので、はみ出さない。
-void drawShotFrame() {
+void drawShotFrame() {  // 撮影の確認（白枠 2px）
   M5.Display.drawRect(view.left, view.top, view.outW, view.outH, kInk);
+  M5.Display.drawRect(view.left + 1, view.top + 1, view.outW - 2, view.outH - 2, kInk);
 }
 
 void drawLiveOverlays() {  // ライブ描画の後に重ねる（露出補正は HUD 上段中央に常時）
   drawHud(hudRead(), swBatt);
-  static bool flashWas = false;
-  const bool flashNow = int32_t(millis() - shotFlashAt.load()) < 180;
-  if (flashNow) drawShotFrame();
-  else if (flashWas) {  // 消えたら一度だけ全面を描き直して枠を消す
-    needClear = true;
-    hudForce = true;
-  }
-  flashWas = flashNow;
 }
 
 void loop() {
@@ -1869,6 +2009,22 @@ void loop() {
   if (menuOpen && menuGrid && gridDirty) {  // 現在値がそろったら一覧の絵を作り直す
     drawGrid();
     gridDirty = false;
+  }
+
+  // 撮影直後は約 1.8 秒ライブを止めて白枠を見せる（撮影の確認＋チラつき回避）
+  static uint32_t drawnFlash = 0;
+  if (!pb && !menuOpen && lastFrame != 0 && int32_t(millis() - shotFlashAt.load()) < 1800) {
+    Frame* fr = nullptr;  // 受信は続けるが描画は止める（最後の映像を保持）
+    while (xQueueReceive(readyQ, &fr, 0) == pdTRUE) {
+      if (current) xQueueSend(freeQ, &current, 0);
+      current = fr;
+    }
+    if (shotFlashAt.load() != drawnFlash) {  // この撮影の枠をまだ描いていなければ描く
+      drawnFlash = shotFlashAt.load();
+      drawShotFrame();
+    }
+    delay(10);
+    return;
   }
 
   Frame* f = nullptr;
