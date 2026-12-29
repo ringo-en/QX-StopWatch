@@ -1,10 +1,12 @@
 # QX-StopWatch
 
-手首の M5Stack StopWatch を、Sony QX シリーズの**背面液晶（ファインダー）兼シャッター**代わりにする。
+手首の M5Stack StopWatch を、Sony QX シリーズの**背面液晶（ファインダー）**代わりにする。
+
+![DSC-QX100 の背面に取り付けた M5Stack StopWatch。丸い画面にライブビューと設定メニューが表示されている](docs/qx-stopwatch.jpg)
 
 ## 誰のためか
 Sony QX シリーズを、スマホなしで使いたい人。
-レンズ（QX）は好きな位置に置き、手元の M5Stack StopWatch を背面液晶代わりにして映像を見て、ボタンで撮る。
+レンズ（QX）は好きな位置に置き、手元の M5Stack StopWatch を背面液晶代わりにして、映像を見ながらピントや露出を合わせる。撮影は QX 本体のシャッターボタンで行う。
 
 > **動作確認は DSC-QX100 のみ**です。QX シリーズは Camera Remote API が共通のため QX10 / QX30 / QX1 などでも動く可能性がありますが、作者は未検証です（自己責任でお試しください）。
 
