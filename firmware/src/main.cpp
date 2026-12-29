@@ -15,6 +15,7 @@
 #include <WiFiUdp.h>
 #include <esp_wifi.h>
 #include <esp_jpeg_dec.h>
+#include <Preferences.h>
 
 #include <atomic>
 #include <vector>
@@ -91,6 +92,7 @@ struct CameraRequest {
   uint32_t seq;
   float u, v;  // Focus: 映像の中の位置（0〜1）
   int item;    // LoadSetting, ApplySetting
+  bool shoot;  // Focus: AF 成功後にシャッターも切る（タッチ撮影）
 };
 QueueHandle_t cameraQ, afResultQ;
 SemaphoreHandle_t cameraMutex;
@@ -147,8 +149,8 @@ std::string getCameraUrl() {
   return cameraUrl;
 }
 
-void sendCamera(Command command, int item = 0, float u = 0, float v = 0) {
-  const CameraRequest req{command, focusSeq, u, v, item};
+void sendCamera(Command command, int item = 0, float u = 0, float v = 0, bool shoot = false) {
+  const CameraRequest req{command, focusSeq, u, v, item, shoot};
   xQueueSend(cameraQ, &req, 0);
 }
 
@@ -281,8 +283,18 @@ void cameraTask(void*) {
           const bool ok = rpc(url, "setTouchAFPosition", res, params) &&
                           (res["result"][1]["AFResult"] | false);
           Serial.printf("[af] %s %u ms\n", ok ? "合った" : "合わなかった", unsigned(millis() - t));
-          post(seq, ok ? AfState::Focused : AfState::Failed);
-          watching = ok;
+          if (ok && req.shoot) {  // タッチ撮影: ピントが合ったらそのままシャッター
+            JsonDocument sh;
+            rpc(url, "actTakePicture", sh, "", true);  // 撮影（白枠は getEvent 検知で光る）
+            buzzRequest = 1;
+            cancelTouch(url);  // 枠を解除
+            touchHeld = false;
+            watching = false;
+            post(seq, AfState::None);  // 枠を消す
+          } else {
+            post(seq, ok ? AfState::Focused : AfState::Failed);
+            watching = ok;
+          }
           break;
         }
         case Command::Release:
@@ -605,6 +617,14 @@ M5Canvas canvas(&M5.Display);  // 文字の画面用（PSRAM）
 M5Canvas strip;                // 映像の帯に枠を重ねるため（内蔵 RAM の stripBuf を指す）
 bool fillView = false;
 bool needClear = true;  // 映像の外側に前の表示が残っている
+bool touchShutter = false;  // タッチ撮影（タップでピント→そのままシャッター）。既定 OFF
+bool btnSwap = false;       // 黄・青ボタンの割り当てを入れ替える
+bool hudForce = true;       // 画面が消えた後など、HUD を必ず描き直す
+Preferences prefs;          // 設定の保存（NVS）
+void saveSettings() {
+  prefs.putBool("ts", touchShutter);
+  prefs.putBool("bs", btnSwap);
+}
 View view;
 uint32_t pushUs;  // 転送待ちの合計
 
@@ -875,6 +895,17 @@ void drawIcon(lgfx::LGFXBase& d, int id, int cx, int cy, uint32_t col) {
 
 // ハニカムを menuCanvas に描く。背景は透過キー（kMenuKey）なので、重ねると
 // タイル以外は背景のライブ映像が見える。
+// 中央タイル（ボタン入替）の半径
+constexpr int kCenterR = 56;
+
+// ボタン入替のアイコン（⇄: 上は右向き・下は左向きの矢印）
+void drawSwapIcon(lgfx::LGFXBase& d, int cx, int cy, uint32_t col) {
+  d.drawFastHLine(cx - 12, cy - 4, 20, col);
+  d.fillTriangle(cx + 8, cy - 9, cx + 8, cy + 1, cx + 15, cy - 4, col);
+  d.drawFastHLine(cx - 8, cy + 4, 20, col);
+  d.fillTriangle(cx - 8, cy - 1, cx - 8, cy + 9, cx - 15, cy + 4, col);
+}
+
 void drawGrid() {
   M5Canvas& c = menuCanvas;
   c.fillScreen(kMenuKey);
@@ -903,10 +934,30 @@ void drawGrid() {
     c.drawString(val.c_str(), cx, cy + 28);
     c.setTextSize(1);
   }
+  // 中央: ボタン入替（設定）タイル
+  const int mc = c.width() / 2;
+  c.fillCircle(mc, mc, kCenterR, 0x18E3);
+  c.drawCircle(mc, mc, kCenterR, 0x4208);
+  drawSwapIcon(c, mc, mc - 14, kInk);
+  c.setTextDatum(middle_center);
+  c.setFont(&fonts::lgfxJapanGothicP_16);
+  c.setTextColor(TFT_LIGHTGREY);
+  c.drawString("ボタン", mc, mc + 8);
+  c.setFont(&fonts::lgfxJapanGothicP_20);
+  c.setTextColor(TFT_YELLOW);
+  c.drawString(btnSwap ? "入替" : "標準", mc, mc + 30);
+  c.setTextSize(1);
 }
 
 // タップが当たったタイルを開く。当たれば true
 bool tapGrid(int x, int y) {
+  const int mc = M5.Display.width() / 2;  // 中央: ボタン入替をその場でトグル
+  if ((x - mc) * (x - mc) + (y - mc) * (y - mc) <= kCenterR * kCenterR) {
+    btnSwap = !btnSwap;
+    saveSettings();
+    gridDirty = true;
+    return true;
+  }
   for (int i = 0; i < kSettingCount; ++i) {
     int cx, cy;
     tileCenter(i, cx, cy);
@@ -1202,6 +1253,10 @@ void setup() {
   M5.Display.setBrightness(kBright);
   lastActivityMs = millis();
 
+  prefs.begin("qxsw", false);  // 保存した設定を読み込む
+  touchShutter = prefs.getBool("ts", false);
+  btnSwap = prefs.getBool("bs", false);
+
   canvas.setPsram(true);
   canvas.setColorDepth(16);
   for (auto& b : stripBuf)
@@ -1239,9 +1294,12 @@ void setup() {
 // ボタン、タッチ、カメラの応答を反映する。描き直しが必要なら true
 bool handleInput(bool live) {
   bool dirty = false;
-  // 黄ボタン: 再生の出入り（ライブ中でも再生中でも効く）
-  if (yellowPressed.exchange(false)) {
-    Serial.println("[button] 黄→再生");
+  // ボタン割り当て（btnSwap で黄・青を入れ替える）。標準=青:メニュー/黄:再生
+  const bool yb = yellowPressed.exchange(false), bb = bluePressed.exchange(false);
+  const bool playBtn = btnSwap ? bb : yb;  // 再生の出入り
+  const bool menuBtn = btnSwap ? yb : bb;  // メニュー
+  if (playBtn) {
+    Serial.println("[button] 再生");
     wantPlayback = !wantPlayback;
   }
   if (playbackActive) {
@@ -1276,8 +1334,8 @@ bool handleInput(bool live) {
     needClear = true;
     dirty = true;
   }
-  if (bluePressed.exchange(false) && (live || menuOpen)) {
-    Serial.println("[button] 青→メニュー");
+  if (menuBtn && (live || menuOpen)) {
+    Serial.println("[button] メニュー");
     if (!menuOpen) {  // 閉 → ハニカム一覧を開く
       if (focus.state != AfState::None) {  // タップのピント/測光の固定を外してから読む
         focus.state = AfState::None;       // （固定中は getAvailable* が失敗して全部 - になる）
@@ -1310,13 +1368,18 @@ bool handleInput(bool live) {
       }
       continue;
     }
-    if (e.gesture == Gesture::Drag) {  // ライブ: 左右フリックで露出補正（上下は割当なし）
+    if (e.gesture == Gesture::Drag) {  // ライブ: 左右=露出補正 / 上下=タッチ撮影 ON・OFF
       if (abs(e.dx) > abs(e.dy) && abs(e.dx) >= 40) {
         if (focus.state != AfState::None) {  // ピント枠は消す（露出変更のため固定も外す）
           focus.state = AfState::None;
           ++focusSeq;
         }
         sendCamera(Command::AdjustEv, e.dx > 0 ? 1 : -1);  // 右=明るく / 左=暗く
+        dirty = true;
+      } else if (abs(e.dy) > abs(e.dx) && abs(e.dy) >= 40) {
+        touchShutter = e.dy < 0;  // 上=ON / 下=OFF
+        saveSettings();
+        hudForce = true;  // 上段中央の表示を更新
         dirty = true;
       }
       continue;
@@ -1336,7 +1399,7 @@ bool handleInput(bool live) {
     if (view.toImage(e.x, e.y, focus.u, focus.v)) {
       focus.state = AfState::Pending;
       ++focusSeq;
-      sendCamera(Command::Focus, 0, focus.u, focus.v);
+      sendCamera(Command::Focus, 0, focus.u, focus.v, touchShutter);  // ON ならそのまま撮影
     }
   }
   AfResult r;
@@ -1526,7 +1589,6 @@ void drawPbOverlay() {
 
 // ---- ライブ画面の情報表示（HUD） ----
 int swBatt = -1;        // StopWatch の電池残量（%）。loop で更新
-bool hudForce = true;   // 画面が消えた後など、HUD を必ず描き直す
 
 const char* modeCode(const char* m) {  // 撮影モードを短い記号に（メニュー表記とそろえる）
   if (!strcmp(m, "Aperture")) return "A";
@@ -1700,6 +1762,26 @@ void drawHud(const HudInfo& h, int batt) {
     d.fillRect(bx + 1, by + 1, 16 * std::max(0, std::min(100, batt)) / 100, 9, col);
     d.setTextColor(col);
     d.drawString(buf, rx, topY);
+  }
+  // 上帯 中央: タッチ撮影の ON/OFF（カメラアイコン＋状態）
+  {
+    const char* st = touchShutter ? "ON" : "OFF";
+    const uint32_t col = touchShutter ? TFT_YELLOW : TFT_DARKGREY;
+    d.setFont(&fonts::lgfxJapanGothicP_16);
+    d.setTextDatum(bottom_left);
+    d.setTextSize(1);
+    const int icoW = 22, gap = 4;
+    const int sw = d.textWidth(st);
+    const int total = icoW + gap + sw;
+    const int x = cx - total / 2;
+    d.fillRoundRect(x - 6, topY - 22, total + 12, 24, 6, TFT_BLACK);
+    // カメラアイコン
+    const int iy = topY - 16;
+    d.drawRoundRect(x, iy, icoW, 14, 3, col);
+    d.fillRect(x + icoW / 2 - 4, iy - 3, 8, 4, col);
+    d.fillCircle(x + icoW / 2, iy + 7, 4, col);
+    d.setTextColor(col);
+    d.drawString(st, x + icoW + gap, topY);
   }
   // 下段: 3 段（1 モード/絞り/SS/ISO、2 露出補正インジケーター、3 WB）。円幅に合わせ縮小
   auto centerLine = [&](const std::string& s, int y) {
