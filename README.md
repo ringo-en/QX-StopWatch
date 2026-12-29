@@ -1,6 +1,6 @@
 # QX-StopWatch
 
-手首の M5Stack StopWatch を、Sony QX シリーズの**背面液晶（ファインダー）**代わりにする。
+手首の M5Stack StopWatch を、Sony QX シリーズの**背面液晶**（ファインダー）代わりにする。
 
 ![DSC-QX100 の背面に取り付けた M5Stack StopWatch。丸い画面にライブビューと設定メニューが表示されている](docs/qx-stopwatch.jpg)
 
